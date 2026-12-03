@@ -42,6 +42,7 @@ def query(v, domain, identifier, at):
     else:
         result.update(movements=[row for row in v.rows('movement', at=at) if row['trip'] in selected],
                       receipts=[row for row in v.rows('receipt', at=at) if row.get('trip') in selected],
+                      weighings=[row for row in v.all('weighing', at).values() if row['trip'] in selected],
                       dispositions=[row for row in v.rows('traffic_disposition', at=at) if row['trip'] in selected],
                       occupancy={k: row['route'][row['cleared']:] for k, row in records.items()
                                  if row['status'] == 'in_bridge'},

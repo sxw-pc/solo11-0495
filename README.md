@@ -78,6 +78,9 @@ python3 -B -m unittest
 | 命令 | `at` 之外的数据 |
 | --- | --- |
 | `traffic reserve` | `trip`、`vehicle`、`direction`、有序车道 `route`、`start`、`end`、有序 `groups`（每项 `type`、`demand`） |
+| `traffic hold` | 同预约字段，`groups` 只给固定有序的轴组类型，另附 `manifests` 候选整车清单（每份按同序列出各组整数需求），可选 `weigh_budget` |
+| `traffic weigh` | `trip`、本次 `weighing` 称量要求、`position`、整数 `value`，附回执字段 |
+| `traffic commit` | `trip`，把仍可能且全部合格的清单兑现为正式承诺 |
 | `traffic review` | `trip`，改约时可加 `start`、`end` |
 | `traffic enter` / `traffic exit` | `trip`、回执字段 |
 | `traffic clear-segment` | `trip`、`lane`、回执字段 |
@@ -85,6 +88,10 @@ python3 -B -m unittest
 | `traffic query` | `--id` 车次、`--at` 业务时刻，返回承诺、实际占用、动作和协调事项 |
 
 同一方向的路线按 `span_order` 逐跨前进。预约整个窗口都须有可信证据，每段的逐组限额与整车限额均通过。窗口邻接允许，重叠不允许。受影响的预约失去资格时写入撤回记录并转 `needs_reschedule`，由协调员显式复核恢复。已经驶入的车辆保留其未清空车道；驶入后窗口到期或取消请求都不会改变实体事实。在相关车辆完全离桥前，改变其路线依赖支点的卸载与回落会被拒。车道清空与最终离桥各有回执。
+
+货场一次交来多份候选整车清单时，用 `traffic hold` 办理留窗。每份清单按固定轴组顺序给出各组整数需求，系统以车次为单位保存全部可能性，并让每份完整清单**独立**通过整个预约窗口的路线、冲突、逐组限额与整车容量核验；至少一份通过才受理留窗。留窗车次与正式承诺一样占用冲突时段，其他车不能抢占，但留窗本身不能驶入，也不能由 `traffic review` 转成承诺。系统采用逐组自适应复称：`traffic hold` 和每次 `traffic weigh` 的回执给出下一次应称的位置（`next_position`）以及再读一次是否仍可能改变结论（`another_reading_may_change_decision`）。复称读数只淘汰该位置数值不符的整份清单，下一个称量要求只引用已经确认收到的数据，自动跳到仍能区分剩余清单的最低位。称量回执须引用车次和本次发出的 `weighing` 要求，并沿用独立见证人约定；同一请求重放不重复耗用称量次数，别的车次、未要求位置或已关闭的称量要求都不能改变清单。
+
+复称结束时，仍有可能的清单非空且每份都通过当时对剩余窗口的核验，才可用 `traffic commit` 签发正式承诺；系统核验的始终是一份辆可能出现的完整整车，从不把多份清单逐组取最大值拼成虚构超载车。若预算用完仍无法证明、剩余清单全部不合格，或读数与全部清单矛盾，回执说明缘由（`WEIGH_BUDGET_EXHAUSTED`、`NO_QUALIFIED_MANIFEST`、`WEIGHING_CONTRADICTION`）并释放留窗（车次转 `released`），冲突车辆随后可重新申请。若留窗时每份候选清单本身就都合格，则无需任何复称即可直接兑现。承诺之后观测变化使任一仍可能清单失去资格的，按既有撤回规则转 `needs_reschedule`；已经驶入的车辆只登记协调事项，实体占用保留。
 
 演示后可执行以下两个独立命令。第一个只发布当前给定时刻的判断。第二个返回 `TRIP_STATE` 和退出码 1，原车次依然 `exited`。
 

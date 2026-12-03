@@ -18,6 +18,8 @@ COMMANDS = {
     'repair accept': '独立复核并签收',
     'traffic reserve': '登记车辆并提交全路线预约',
     'traffic review': '协调员重新复核窗口',
+    'traffic plan': '离线拟案联动改约整组窗口',
+    'traffic confirm-plan': '一次确认并换发整组承诺',
     'traffic enter': '登记驶入见证',
     'traffic clear-segment': '按序登记车道清空见证',
     'traffic exit': '登记完全离桥见证',
@@ -53,7 +55,13 @@ def dispatch(v, command, p):
     at = p['at']
     domain, action = command.split()
     if domain == 'traffic':
-        return traffic.reserve(v, p) if action == 'reserve' else traffic.act(v, p, action)
+        if action == 'reserve':
+            return traffic.reserve(v, p)
+        if action == 'plan':
+            return traffic.plan(v, p)
+        if action == 'confirm-plan':
+            return traffic.confirm_plan(v, p)
+        return traffic.act(v, p, action)
     if action == 'assess':
         decision = observe.publish(v, at)
         return {'after': decision, 'evidence': {k: lane['evidence'] for k, lane in decision['lanes'].items()}}

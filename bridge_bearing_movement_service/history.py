@@ -40,9 +40,13 @@ def query(v, domain, identifier, at):
                       acceptance=[row for row in v.rows('acceptance', at=at) if row['order'] in selected],
                       receipts=[row for row in v.rows('receipt', at=at) if row.get('order') in selected])
     else:
+        plan_rows = [row for row in v.all('reschedule_plan', at).values()
+                     if identifier is None or identifier in row['id']
+                     or any(item['trip'] == identifier for item in row['allocation'])]
         result.update(movements=[row for row in v.rows('movement', at=at) if row['trip'] in selected],
                       receipts=[row for row in v.rows('receipt', at=at) if row.get('trip') in selected],
                       dispositions=[row for row in v.rows('traffic_disposition', at=at) if row['trip'] in selected],
+                      reschedule_plans=plan_rows,
                       occupancy={k: row['route'][row['cleared']:] for k, row in records.items()
                                  if row['status'] == 'in_bridge'},
                       promises={k: {'route': row['route'], 'window': [row['start'], row['end']]}

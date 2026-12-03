@@ -79,12 +79,20 @@ python3 -B -m unittest
 | --- | --- |
 | `traffic reserve` | `trip`、`vehicle`、`direction`、有序车道 `route`、`start`、`end`、有序 `groups`（每项 `type`、`demand`） |
 | `traffic review` | `trip`，改约时可加 `start`、`end` |
+| `traffic plan` | 唯一 `plan`、`at`、有序 `participants`（每项 `trip`、当前 `promise` 及若干完整 `windows`） |
+| `traffic confirm-plan` | `plan`，确认看到的那组窗口 |
 | `traffic enter` / `traffic exit` | `trip`、回执字段 |
 | `traffic clear-segment` | `trip`、`lane`、回执字段 |
 | `traffic cancel` | `trip` |
 | `traffic query` | `--id` 车次、`--at` 业务时刻，返回承诺、实际占用、动作和协调事项 |
 
 同一方向的路线按 `span_order` 逐跨前进。预约整个窗口都须有可信证据，每段的逐组限额与整车限额均通过。窗口邻接允许，重叠不允许。受影响的预约失去资格时写入撤回记录并转 `needs_reschedule`，由协调员显式复核恢复。已经驶入的车辆保留其未清空车道；驶入后窗口到期或取消请求都不会改变实体事实。在相关车辆完全离桥前，改变其路线依赖支点的卸载与回落会被拒。车道清空与最终离桥各有回执。
+
+### 联动改约
+
+两辆以上尚未驶入的车次可离线拟案互换窗口。`traffic plan` 列出每辆参与车的车次、当前承诺编号 `promise` 和它可接受的若干完整窗口（仍可接受的旧窗口也可入选）；车次、车辆、路线、方向和轴组全部沿用原登记，只调整窗口。每个候选窗口都按 `observe` 的设备状态和承载条件核验整段窗口，窗口内的读数失效或支撑限载同样使候选失效；组外有效预约照旧占用，桥上车辆尚未清空的车道及同车占用按现有规则判定。整组枚举可行组合，组内两个新窗口在同车或共用车道上交叠即淘汰，无解时返回 `PLAN_NO_SOLUTION` 且原承诺保持有效。
+
+裁决顺序固定且可解释：先取改动司机数最少，再取任一车辆的最大延迟最小，最后按车次与窗口字典序稳定平局。拟案响应给出实际分配 `allocation`、`changed_drivers`、`max_delay_seconds` 与可行组合数，拟案本身只写入 `reschedule_plan` 记录和 `planned` 协调事项，旧承诺继续有效。`traffic confirm-plan` 在同一事务内核对每辆车的原承诺是否仍有效（编号不符即整份退回 `PROMISE_STALE`）、重新核验所选窗口和组内外冲突，再一次写入换发结果：窗口未变的车只留 `rechecked` 复核并保留原承诺编号，改窗的车换发新承诺并记 `reissued`。确认针对看到的那组具体窗口，不会因后来出现其他可行组合而自行换单；测点撤信只打掉某辆车所选窗口时，即使它还有备用窗口也退回整份拟案，不发生部分改约。同一确认请求重放返回原回执。`traffic query` 的 `reschedule_plans` 给出拟案最新修订，配合 `dispositions` 可追到换发前的承诺和换发记录。
 
 演示后可执行以下两个独立命令。第一个只发布当前给定时刻的判断。第二个返回 `TRIP_STATE` 和退出码 1，原车次依然 `exited`。
 

@@ -5,6 +5,7 @@ from .storage import InputError, Reject
 
 COMMANDS = {
     'configure': '登记不可变拓扑及规则版本',
+    'configure replace': '正式换版：继任版本在当前区间尾部接续',
     'observe baseline': '登记初始基准',
     'observe correct-baseline': '追加有见证的基准更正',
     'observe record': '登记原始读数',
@@ -50,6 +51,8 @@ def mutate(store, request, command, payload):
 def dispatch(v, command, p):
     if command == 'configure':
         return config.register(v, p)
+    if command == 'configure replace':
+        return config.replace_rule(v, p)
     at = p['at']
     domain, action = command.split()
     if domain == 'traffic':

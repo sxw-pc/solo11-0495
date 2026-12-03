@@ -178,3 +178,31 @@ def refresh(v, at, lanes):
                 qualify(v, trip, effective, trip['route'][trip['cleared']:])
             except Reject as error:
                 disposition(v, trip, effective, 'coordination', error.result)
+
+
+def in_bridge_replacement_check(v, at):
+    """换版时仍在桥上的车：每条尚未清空的车道都须在新版下合格。"""
+    blocked = []
+    for trip in v.all('trip').values():
+        if trip['status'] != 'in_bridge':
+            continue
+        remaining = trip['route'][trip['cleared']:]
+        try:
+            route_check(rules(v, at), remaining, trip['direction'])
+            qualify(v, trip, at, remaining)
+        except Reject as error:
+            blocked.append({'trip': trip['id'], 'lanes': remaining, 'reason': error.result})
+    return blocked
+
+
+def reserved_replacement_failures(v, at):
+    """尚未驶入的预约按换版后的实际时间线核对整个剩余窗口，返回 (车次, 失败证据) 列表。"""
+    failures = []
+    for trip in v.all('trip').values():
+        if trip['status'] != 'reserved' or trip['end'] <= at:
+            continue
+        try:
+            window_proof(v, trip, at)
+        except Reject as error:
+            failures.append((trip, error.result))
+    return failures

@@ -35,6 +35,17 @@ python3 -B -m unittest
 
 `devices` 以设备为键，每项指定 `type`、`spans` 及必需 `points`。`bearing` 属于单跨，另指定 `seat`、`series`、`interface`、`generation`。`joint` 可关联相邻两跨。`lanes` 各项指定 `span`、依赖 `devices` 和 `supports`、允许的 `directions`（`forward`、`reverse`）、分类轴组额度 `groups`、整车额度 `total`。`zones` 逐项为 `[最低温度,最高温度,工作下限,工作上限]`，`max_age` 是读数有效秒数。
 
+### 正式换版
+
+`replace`（内部命令名 `configure replace`）为已运行台账提供正式换版，`configure` 独立登记互不重叠区间的原有用法继续可用。数据须指明要接替的当前版本 `current_version`、完整继任规则包 `successor`、授权换版时间范围 `window_start`、`window_end`（左闭右开）以及本次业务时刻 `at`。继任规则包的 `start` 必须等于 `at`，交接精确到生效时刻：前一刻仍用旧版，生效时起用新版。首版只处理当前区间尾部的接替，继任版本允许修改支点 `capacity` 与 `traffic` 分档、车道 `total` 和轴组 `groups` 限额；支点身份（含 `initial`、`temporary`）、设备归属、路线拓扑和测量规则（`zones`、`max_age`）必须原样沿用，否则返回 `RULE_STRUCTURE`。
+
+换版前先用维修回执留下的实际支承（含临时支点占用）核新版容量，任一跨不兼容即返回 `SUPPORT_VERSION` 并整单退回，旧版继续有效，维修工班仍按原台账操作。写入新版后，仍在桥上的车每条尚未清空的车道都必须在新版下容纳其方向、各轴组与总需求，否则返回 `REPLACE_OCCUPANCY` 硬挡换版，原占用持续到实际清段；尚未驶入的预约按换版后的实际时间线核对整个剩余窗口。
+
+值班室的固定取舍：若存在换版后失去资格、且已通知司机的预约（窗口晚于生效时刻），当全部受影响预约都能在授权窗口内走完时，返回 `REPLACE_DEFERRED`（业务拒绝、回执可重放），保留旧规则与原承诺，并在 `suggested_at` 给出最快重新办理时刻；否则立即切换，把受影响预约写入撤回记录并转 `needs_reschedule`，全程合格的预约保留原承诺。换版操作本身不改车次窗口、不替司机重发承诺。重新办理只看届时的实际占用与支承，先前给出的建议时间不是许可：司机过了预约末点仍在桥上时照样挡住。
+
+成功回执说明当前采用的规则（`rule`、`previous_rule`、`effective_at`、`interval`）、受影响承诺 `affected_promises` 以及立即切换或延期的 `reason`。继任生效与受影响预约的处置在同一事务落库，提交失败时查询只看到旧规则和原承诺；同一请求编号重放返回原回执（含业务拒绝）。已登记在换版时刻之后的业务动作不能被倒签换版重新解释（`RULE_ALREADY_REPLACED`）。
+
+
 ### 观测
 
 | 命令 | `at` 之外的数据 |

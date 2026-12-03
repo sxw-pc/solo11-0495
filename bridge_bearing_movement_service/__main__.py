@@ -33,6 +33,8 @@ def parser():
     demo = sub.add_parser('demo', help='在空业务库演示合成案例')
     demo.add_argument('--case', choices=('all', 'normal', 'failure'), default='all')
     mutation_args(sub.add_parser('configure', help=COMMANDS['configure']))
+    mutation_args(sub.add_parser('replace', help=COMMANDS['configure replace'],
+                                 description=COMMANDS['configure replace']))
     explain = sub.add_parser('explain', help='原决定及双时间重算')
     explain.add_argument('--at', required=True)
     explain.add_argument('--known-at')
@@ -100,7 +102,12 @@ def execute(args):
                 result = history.query(view, args.domain, args.id, time(args.at) if args.at else now())
             return {'code': 'OK', 'message': '查询完成', **result}
         data = json.loads(args.file.read_text(encoding='utf-8') if args.file else args.data)
-        command = args.domain if args.domain == 'configure' else f'{args.domain} {args.action}'
+        if args.domain == 'replace':
+            command = 'configure replace'
+        elif args.domain == 'configure':
+            command = 'configure'
+        else:
+            command = f'{args.domain} {args.action}'
         return mutate(store, args.request_id, command, data)
 
 

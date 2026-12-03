@@ -1,5 +1,5 @@
 """Command dispatch and atomic cross-subsystem consequences."""
-from . import config, observe, repair, traffic
+from . import config, followup, observe, repair, traffic
 from .storage import InputError, Reject
 
 
@@ -22,6 +22,10 @@ COMMANDS = {
     'traffic clear-segment': '按序登记车道清空见证',
     'traffic exit': '登记完全离桥见证',
     'traffic cancel': '取消尚未驶入的预约',
+    'followup review': '登记超限事件待核录像与对时证据',
+    'followup clock': '补录可靠的对时记录',
+    'followup claim': '领取当前回访事项',
+    'followup close': '办结已领取的回访事项',
 }
 
 
@@ -31,7 +35,8 @@ def mutate(store, request, command, payload):
     def handle(v, p):
         domain = command.split()[0]
         key, kind = {'configure': ('version', 'rules'), 'observe': ('reading', 'reading'),
-                     'repair': ('order', 'repair'), 'traffic': ('trip', 'trip')}[domain]
+                     'repair': ('order', 'repair'), 'traffic': ('trip', 'trip'),
+                     'followup': ('review', None)}.get(domain, (None, None))
         identifier = p.get(key)
         existing = v.get(kind, identifier, required=False) if isinstance(identifier, str) else None
         try:
@@ -52,6 +57,12 @@ def dispatch(v, command, p):
         return config.register(v, p)
     at = p['at']
     domain, action = command.split()
+    if domain == 'followup':
+        if action == 'review':
+            return followup.register(v, p)
+        if action == 'clock':
+            return followup.clock(v, p)
+        return followup.claim(v, p) if action == 'claim' else followup.close(v, p)
     if domain == 'traffic':
         return traffic.reserve(v, p) if action == 'reserve' else traffic.act(v, p, action)
     if action == 'assess':
@@ -94,5 +105,9 @@ def dispatch(v, command, p):
     traffic.refresh(v, at, lane_names)
     effective = max([at] + [row['at'] for kind in ('reading', 'validity', 'trip', 'repair', 'support') for row in v.rows(kind)])
     decision = observe.publish(v, effective)
-    return {**result, 'decision_id': v.request, 'affected_lanes': {name: data for name, data in decision['lanes'].items()
-                                                                   if name in lane_names}}
+    followups = followup.refresh(v, effective)
+    output = {'decision_id': v.request, 'followups': followups}
+    if domain == 'observe' and action in ('record', 'validity', 'correct-baseline'):
+        output.update(followup.public_view(v, effective))
+    return {**result, **output, 'affected_lanes': {name: data for name, data in decision['lanes'].items()
+                                                   if name in lane_names}}

@@ -4,7 +4,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from . import history
+from . import followup, history
 from .service import COMMANDS, mutate
 from .storage import InputError, Reject, Store, View, dump, now, require, time
 
@@ -37,8 +37,9 @@ def parser():
     explain.add_argument('--at', required=True)
     explain.add_argument('--known-at')
     explain.add_argument('--known-seq', type=int, help='同一入库时刻的提交序号上界')
-    for domain in ('observe', 'repair', 'traffic'):
-        operations = sub.add_parser(domain, help={'observe': '观测', 'repair': '维修', 'traffic': '通行'}[domain])
+    for domain in ('observe', 'repair', 'traffic', 'followup'):
+        operations = sub.add_parser(domain, help={'observe': '观测', 'repair': '维修', 'traffic': '通行',
+                                                   'followup': '超限回访'}[domain])
         actions = operations.add_subparsers(dest='action', required=True)
         for key, description in COMMANDS.items():
             if key.startswith(domain + ' '):
@@ -96,6 +97,8 @@ def execute(args):
             if args.domain == 'explain':
                 result = history.explain(view, time(args.at), time(args.known_at) if args.known_at else None,
                                          args.known_seq)
+            elif args.domain == 'followup':
+                result = followup.report(view, args.id, time(args.at) if args.at else now())
             else:
                 result = history.query(view, args.domain, args.id, time(args.at) if args.at else now())
             return {'code': 'OK', 'message': '查询完成', **result}

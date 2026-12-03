@@ -78,9 +78,9 @@ def validity(v, p):
     return {'id': p['point'], 'before': prior, 'after': item, 'evidence': [v.request]}
 
 
-def point_condition(v, r, point, at, readings):
+def point_condition(v, r, point, at, readings, flags_at=None):
     result = {'point': point, 'status': 'insufficient', 'evidence': [], 'rule': r['id']}
-    flags = v.get('validity', point, at, required=False)
+    flags = v.get('validity', point, at if flags_at is None else flags_at, required=False)
     candidates = readings.get(point, [])
     if candidates:
         latest = candidates[-1]['at']
@@ -163,8 +163,65 @@ def evaluate(v, at):
         status = 'blocked' if blocked else 'unknown' if reasons else 'eligible'
         lanes[name] = {'status': status, 'capacity': amount if status == 'eligible' else None,
                        'groups': spec['groups'], 'directions': spec['directions'], 'span': spec['span'],
-                       'reasons': reasons, 'evidence': sorted(set(evidence))}
+                       'points': points, 'reasons': reasons, 'evidence': sorted(set(evidence))}
     return {'at': at, 'rule': r['id'], 'interval': [r['start'], r['end']], 'devices': devices, 'lanes': lanes}
+
+
+def lane_conditions(v, at, lanes, flags_at=None):
+    """Evaluate only the devices the selected lanes depend on.
+
+    ``flags_at`` lets a caller pin the recency of validity evidence, so a
+    review of an earlier instant still honours the flags on record now.
+    """
+    try:
+        r = rules(v, at)
+    except Reject:
+        return {lane: {'status': 'unknown', 'reasons': [{'reason': 'RULE_UNKNOWN'}], 'evidence': []}
+                for lane in lanes}
+    readings = {}
+    for row in v.rows('reading', at=at):
+        readings.setdefault(row['point'], []).append(row)
+    active = {'working', 'paused', 'needs_review'}
+    orders = v.all('repair', at).values()
+    selected = {}
+    for lane in lanes:
+        spec = r['lanes'].get(lane)
+        if spec is None:
+            selected[lane] = {'status': 'unknown', 'reasons': [{'reason': 'RULE_OR_LANE_UNKNOWN'}],
+                              'evidence': []}
+            continue
+        evidence, reasons, points, blocked = [], [], [], False
+        for device in spec['devices']:
+            d = r['devices'][device]
+            isolation = [o['id'] for o in orders if o['device'] == device and o['status'] in active]
+            for point in d['points']:
+                info = point_condition(v, r, point, at, readings, flags_at)
+                evidence.extend(info['evidence'])
+                points.append(info)
+                if info['status'] != 'within':
+                    reasons.append({'device': device, 'point': point,
+                                    'reason': info.get('reason', 'WORK_EXCEEDED')})
+                blocked |= info['status'] == 'exceeded'
+            blocked |= bool(isolation)
+            for order in isolation:
+                reasons.append({'device': device, 'order': order, 'reason': 'REPAIR_ISOLATION'})
+                evidence.append(order)
+        amount = spec['total']
+        try:
+            state = support_state(v, r, spec['span'], at)
+            for point in spec['supports']:
+                bands = r['spans'][spec['span']]['supports'][point]['traffic']
+                amount = min(amount, [limit for threshold, limit in bands
+                                      if threshold <= state['shares'][point]][-1])
+            if 'receipt' in state:
+                evidence.append(state['receipt'])
+        except Reject as error:
+            reasons.append({'reason': error.result['code']})
+        status = 'blocked' if blocked else 'unknown' if reasons else 'eligible'
+        selected[lane] = {'status': status, 'capacity': amount if status == 'eligible' else None,
+                          'groups': spec['groups'], 'directions': spec['directions'], 'span': spec['span'],
+                          'points': points, 'reasons': reasons, 'evidence': sorted(set(evidence))}
+    return selected
 
 
 def publish(v, at):

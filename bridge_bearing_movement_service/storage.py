@@ -137,14 +137,25 @@ class Store:
 
 
 class View:
-    def __init__(self, store, seq=None, request=None, known=None, cutoff=None):
+    def __init__(self, store, seq=None, request=None, known=None, cutoff=None, rows=None):
         self.store = store
         self.seq = seq
         self.request = request
         self.known = known
         self.cutoff = cutoff
+        # Evidence snapshots retain the exact input rows read for a decision, so
+        # the same judgement can be replayed without re-reading history.
+        self.input_rows = rows
+        self.rows_read = 0
+        self.reads = {}
 
     def rows(self, kind, entity=None, at=None):
+        if self.input_rows is not None:
+            available = [row for row in self.input_rows.get(kind, []) if at is None or row['at'] <= at]
+            self.rows_read += len(available)
+            if entity is not None:
+                available = [row for row in available if row['id'] == entity]
+            return available
         where = ['v.kind=?']
         args = [kind]
         for column, op, value in [('v.entity', '=', entity), ('v.at', '<=', at),
@@ -154,9 +165,11 @@ class View:
                 args.append(value)
         query = ('SELECT v.*, r.known FROM revisions v JOIN requests r USING(seq) WHERE '
                  + ' AND '.join(where) + ' ORDER BY v.at,v.seq,v.ordinal')
-        return [{**json.loads(row['body']), 'id': row['entity'], 'at': row['at'],
-                 'seq': row['seq'], 'known_at': row['known']}
-                for row in self.store.db.execute(query, args)]
+        rows = [{**json.loads(row['body']), 'id': row['entity'], 'at': row['at'], 'seq': row['seq'],
+                 'known_at': row['known']} for row in self.store.db.execute(query, args)]
+        self.rows_read += len(rows)
+        self.reads.setdefault(kind, []).extend(rows)
+        return rows
 
     def all(self, kind, at=None):
         return {row['id']: row for row in self.rows(kind, at=at)}
@@ -169,12 +182,33 @@ class View:
             raise Reject('NOT_REGISTERED', f'未登记 {kind}：{entity}', id=entity)
         return None
 
+    def snapshot(self):
+        result = {}
+        for kind in ('rules', 'baseline', 'reading', 'validity', 'repair', 'support'):
+            seen = set()
+            rows = []
+            for row in self.reads.get(kind, []):
+                key = dump(row)
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(dict(row))
+            result[kind] = rows
+        return result
+
+    @classmethod
+    def from_evidence(cls, store, evidence, known=None):
+        return cls(store, known=known, rows=evidence)
+
+    # An evidence snapshot may only be replayed, never extended: writes made
+    # against it would otherwise be attributed to the historical request.
     def put(self, kind, entity, at, body):
+        require(self.input_rows is None, 'EVIDENCE_READONLY', '证据快照只能重放判定')
         body = {k: v for k, v in body.items() if k not in ('id', 'at', 'seq', 'known_at')}
         self.store.db.execute('INSERT INTO revisions(seq,kind,entity,at,body) VALUES (?,?,?,?,?)',
                               (self.seq, kind, entity, at, dump(body)))
         return {'id': entity, 'at': at, 'seq': self.seq, 'known_at': self.known, **body}
 
     def new(self, kind, entity, at, body):
+        require(self.input_rows is None, 'EVIDENCE_READONLY', '证据快照只能重放判定')
         require(self.get(kind, entity, required=False) is None, 'DUPLICATE', f'编号已使用：{entity}')
         return self.put(kind, entity, at, body)

@@ -16,6 +16,7 @@ COMMANDS = {
     'repair handover': '接班组签收实际交接快照',
     'repair submit': '形成待验收结论',
     'repair accept': '独立复核并签收',
+    'repair release': '以新证据解除签收失效隔离',
     'traffic reserve': '登记车辆并提交全路线预约',
     'traffic review': '协调员重新复核窗口',
     'traffic enter': '登记驶入见证',
@@ -76,7 +77,9 @@ def dispatch(v, command, p):
             return repair.accept_part(v, p)
         if action == 'handover':
             return repair.handover(v, p)
-        if action == 'step':
+        if action == 'release':
+            result = repair.release(v, p)
+        elif action == 'step':
             result = repair.step(v, p)
             if result['support'] is not None:
                 support_span = v.get('repair', p['order'])['spans'][0]

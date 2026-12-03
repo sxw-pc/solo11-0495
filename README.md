@@ -56,10 +56,15 @@ python3 -B -m unittest
 | `repair accept-part` | `order`、`part`、`series`、`interface`、`generation`、回执字段 |
 | `repair step` | `order`、`action`、回执字段及下表的工序字段 |
 | `repair handover` | `order`、签收时复制的 `snapshot`、回执字段，`operator` 为接班组 |
-| `repair submit` / `repair accept` | `order`、回执字段，`accept` 操作者为独立复核员 |
-| `repair query` | `--id` 工单，`--at` 业务时刻，返回交接快照和回执 |
+| `repair submit` / `repair accept` | `order`、回执字段，`accept` 操作者为独立复核员，可附候选测量轮次 `rounds` |
+| `repair release` | `order`、`invalidated`、候选轮次 `rounds`、回执字段，操作者为独立复核员 |
+| `repair query` | `--id` 工单，`--at` 业务时刻，返回交接快照、回执、签收轮次状态和签署方式 |
 
 回执字段为唯一 `receipt`、`operator`、`witness`。见证人与操作者须不同。支座工单的实物顺序为 `lift`、`remove`、`install`、`unload`、`lower`、`release`。同一步可适用多个支点，按实际分次回执。
+
+`repair accept` 可另附 `rounds`，最多四份候选测量轮次。每轮须列明该设备全部必需测点的原始读数编号（`[{"round": "名称", "points": {"测点": "读数编号"}}]`）。每份被纳入签收依据的轮次都须完整、在最后一道必需实物动作之后采集，并在签收时仍处于规则有效期内。依据按各读数采集时刻的归属、基准和温区核对，再以该轮证据判断可信度和工作余量；不同轮次不能拼成一份证明。本实现固定采用整轮并列签署：当场核验合格的完整轮次全部列入同一份签收，任一失效时仍可能由其他轮次独立支撑，只有全部失效才撤回结论。不提交 `rounds` 的既有签收调用沿用当前验收入口，以当时整组读数为唯一依据。
+
+签收后补传同刻异值或登记会改变原测量判定的基准更正，会以新事实复核签收实际涵盖的轮次；完工先后和测量年龄仍按原签收时刻判断。后来出现的读数可改善当前设备状态，但不能补成当年依据。签收结论失效时，本单转 `needs_review` 并写入 `invalidated` 记录，与受影响预约的撤回在同一笔台账操作内生效。解除须由独立复核员调用 `repair release`，明确引用当前失效记录，并用发现问题后重新采集的完整轮次复核；施工工班、旧失效引用或仅补读数均不能解除。原签收、失效和解除记录与已完成的实物工序均保留。
 
 | `action` | 附加字段 |
 | --- | --- |

@@ -38,6 +38,7 @@ def query(v, domain, identifier, at):
                                      if any(o['device'] == k for o in records.values())},
                       handovers=[row for row in v.rows('handover', at=at) if row['order'] in selected],
                       acceptance=[row for row in v.rows('acceptance', at=at) if row['order'] in selected],
+                      round_status={k: repair.round_report(v, order, at) for k, order in records.items()},
                       receipts=[row for row in v.rows('receipt', at=at) if row.get('order') in selected])
     else:
         result.update(movements=[row for row in v.rows('movement', at=at) if row['trip'] in selected],

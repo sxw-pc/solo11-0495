@@ -1,11 +1,15 @@
 """Physical support transfers, crew responsibility and acceptance."""
-from .config import integer, rules, support_state, text
-from .observe import evaluate
-from .storage import Reject, require
+from datetime import datetime, timedelta
+
+from .config import inside, integer, rules, support_state, text
+from .observe import baseline, evaluate, point_device
+from .storage import Reject, require, time
 from .traffic import receipt
 
 
 BEARING_STEPS = ('lift', 'remove', 'install', 'unload', 'lower', 'release')
+MAX_ACCEPTANCE_ROUNDS = 4
+ROUND_SIGNING_MODE = 'all_qualified_rounds'
 
 
 def open_order(v, p):
@@ -218,7 +222,7 @@ def handover(v, p):
             'after': {'crew': incoming, 'status': 'working'}, 'evidence': [token], 'snapshot': observed}
 
 
-def acceptance_proof(v, order, at):
+def physical_proof(v, order, at):
     done = [s for s in order['steps'] if s['action'] in order['required']]
     require(set(order['required']) <= {s['action'] for s in done}, 'INCOMPLETE_STEPS', '缺少必需实物动作回执')
     r = rules(v, at)
@@ -230,15 +234,102 @@ def acceptance_proof(v, order, at):
                     'LOWER_PENDING', '目标座位尚未恢复承托')
             require(old_installation(v, order, at)['part'] == order['part'],
                     'INSTALLED_PART', '当前实物与本单安装回执不符')
+    return {'rule': r['id'], 'interval': [r['start'], r['end']], 'steps': [s['receipt'] for s in done],
+            'final_at': max(s['at'] for s in done)}
+
+
+def acceptance_evidence(v, order, at, proof):
+    """Decide the post-work observation for a whole latest measurement group."""
     decision = evaluate(v, at)
     device = decision['devices'].get(order['device'])
-    final = done[-1]
     require(device and device['status'] == 'within'
-            and all(p['captured'] > final['at'] for p in device['points']),
+            and all(point['captured'] > proof['final_at'] for point in device['points']),
             'POST_WORK_OBSERVATION', '目标设备缺少实物动作完成后的可信观测', evidence=device)
     require(not (set(device['isolation']) - {order['id']}), 'OTHER_ISOLATION', '同设备仍有其他工单隔离')
-    return {'rule': r['id'], 'interval': decision['interval'], 'observations': device['points'],
-            'steps': [s['receipt'] for s in done]}
+    return decision, device
+
+
+def verify_round(v, order, points, signed_at, final_at, check_at, fresh_after=None):
+    """Check one complete measurement round against evidence known at check time.
+
+    Ownership, baseline and temperature zone are resolved at each reading's own
+    capture time; the post-work order and the reading age are judged at the
+    original signing time, so a later investigation cannot refresh the clock.
+    """
+    require(isinstance(points, dict) and points, 'ROUND_FORMAT', '轮次须为测点到原始读数编号的映射')
+    signed_rule = rules(v, signed_at)
+    device = signed_rule['devices'].get(order['device'])
+    require(device is not None and set(points) == set(device['points']),
+            'ROUND_INCOMPLETE', '轮次须覆盖该设备的全部必需测点', required=device and device['points'])
+    verified = {'points': {}, 'captured': {}, 'readings': [], 'work': {}, 'evidence': []}
+    for point in device['points']:
+        rid = points[point]
+        require(isinstance(rid, str) and rid.strip(), 'ROUND_FORMAT', '读数编号须为非空字符串')
+        row = v.get('reading', rid)
+        require(row['point'] == point and row['device'] == order['device'], 'ROUND_SCOPE', '读数归属与测点拓扑不符',
+                point=point, reading=rid)
+        captured, temperature = row['at'], row['temperature']
+        require(captured <= signed_at, 'ROUND_LATE', '签收后才采集的读数不能作为签收依据', reading=rid)
+        require(captured > final_at, 'ROUND_BEFORE_WORK', '轮次须在最后一道必需实物动作之后采集', reading=rid)
+        if fresh_after is not None:
+            require(captured > fresh_after, 'ROUND_STALE', '解除须使用发现问题后重新采集的读数', reading=rid)
+        try:
+            captured_rule = rules(v, captured)
+            name, spec = point_device(captured_rule, point)
+        except Reject as error:
+            raise Reject(**{**error.result, 'reading': rid})
+        require(name == order['device'] and row['span'] in spec['spans'], 'ROUND_SCOPE',
+                '读数归属与采集时刻的测点拓扑不符', reading=rid)
+        try:
+            applied = baseline(v, point, captured, temperature)
+        except Reject as error:
+            raise Reject(**{**error.result, 'reading': rid})
+        zone = next((z for z in captured_rule['zones'] if inside(z[0], z[1], temperature)), None)
+        require(zone is not None, 'NO_TEMPERATURE_ZONE', '轮次读数温度未落入核准温区', reading=rid)
+        value = row['raw'] - applied['offset']
+        require(zone[2] <= value <= zone[3], 'WORK_EXCEEDED', '轮次证据的工作刻度超出余量',
+                reading=rid, work=value, work_range=zone[2:])
+        expiry = time((datetime.fromisoformat(captured)
+                       + timedelta(seconds=captured_rule['max_age'])).isoformat())
+        require(signed_at < expiry, 'READING_EXPIRED', '轮次读数在签收时已超过有效期', reading=rid)
+        rows = [x for x in v.rows('reading', at=check_at) if x['point'] == point and x['at'] == captured]
+        if len({(x['temperature'], x['raw']) for x in rows}) > 1:
+            flags = v.get('validity', point, check_at, required=False)
+            selected = next((x for x in rows if flags and flags['valid'] and x['id'] == flags.get('reading')
+                             and flags['seq'] >= max(y['seq'] for y in rows)), None)
+            require(selected is not None, 'READING_CONFLICT', '同刻异值未提供选读见证',
+                    reading=rid, conflicting=sorted(x['id'] for x in rows))
+            require(selected['id'] == rid, 'READING_CONFLICT', '签收用的是另一份同刻读数',
+                    reading=rid, selected=selected['id'])
+        flags = v.get('validity', point, check_at, required=False)
+        require(not (flags and not flags['valid'] and flags['seq'] >= row['seq']),
+                'POINT_REVOKED', '测点在该轮证据之后被撤销', reading=rid)
+        verified['points'][point] = rid
+        verified['captured'][point] = captured
+        verified['readings'].append(rid)
+        verified['work'][point] = value
+        verified['evidence'].extend([rid, applied['id']])
+    return verified
+
+
+def sign_rounds(v, order, candidates, signed_at, final_at, check_at=None, fresh_after=None, strict=False):
+    require(isinstance(candidates, list) and 0 < len(candidates) <= MAX_ACCEPTANCE_ROUNDS,
+            'ROUND_COUNT', f'候选轮次须为 1 至 {MAX_ACCEPTANCE_ROUNDS} 份')
+    signed, rejected = [], []
+    for index, candidate in enumerate(candidates):
+        label = candidate.get('round') if isinstance(candidate, dict) else None
+        label = label if isinstance(label, str) and label.strip() else str(index + 1)
+        try:
+            verified = verify_round(v, order, candidate.get('points') if isinstance(candidate, dict) else None,
+                                    signed_at, final_at, check_at or signed_at, fresh_after)
+        except Reject as error:
+            if strict:
+                raise
+            rejected.append({'round': label, **error.result})
+            continue
+        signed.append({'round': label, **verified})
+    require(signed, 'ROUND_INVALID', '没有一份轮次可作为签收依据', rejected=rejected)
+    return signed, rejected
 
 
 def finish(v, p, action):
@@ -246,31 +337,139 @@ def finish(v, p, action):
     before = order['status']
     if action == 'submit':
         crew(order, p)
+        require(not order.get('invalidated'), 'RELEASE_REQUIRED', '签收证据已失效，须由独立复核员重新核验解除')
         require(before in ('working', 'needs_review'), 'REPAIR_STATE', '当前工单不可形成待验收结论')
         status = 'awaiting_acceptance'
     else:
         require(before == 'awaiting_acceptance', 'REPAIR_STATE', '缺少有效的待验收结论')
         require(text(p['operator']) not in order['workers'], 'REVIEWER', '复核员须独立于施工责任工班')
         status = 'accepted'
-    proof = acceptance_proof(v, order, p['at'])
+    proof = physical_proof(v, order, p['at'])
+    signed, rejected = None, []
+    if action == 'submit':
+        decision, device = acceptance_evidence(v, order, p['at'], proof)
+        proof.update(interval=decision['interval'], observations=device['points'])
+    elif p.get('rounds') is None:
+        # Existing accept calls keep the current entry: the whole measurement
+        # group adopted at signing time is the sole signed basis.
+        decision, device = acceptance_evidence(v, order, p['at'], proof)
+        proof.update(interval=decision['interval'], observations=device['points'])
+        selected = {point['point']: point['reading'] for point in device['points']}
+        signed, rejected = sign_rounds(v, order, [{'round': 'whole-group', 'points': selected}],
+                                       p['at'], proof['final_at'], check_at=p['at'])
+    else:
+        require(not (set(evaluate(v, p['at'])['devices'][order['device']]['isolation']) - {order['id']}),
+                'OTHER_ISOLATION', '同设备仍有其他工单隔离')
+        signed, rejected = sign_rounds(v, order, p['rounds'], p['at'], proof['final_at'], check_at=p['at'])
     token = receipt(v, p, action, 'repair')
-    v.new('acceptance', token, p['at'], {'order': order['id'], 'status': status,
-                                        'evidence': proof, 'prior': order.get('conclusion')})
+    record = {'order': order['id'], 'status': status, 'evidence': proof, 'prior': order.get('conclusion')}
+    if signed:
+        record.update(signed_rounds=signed, rejected_rounds=rejected,
+                      acceptance_mode=ROUND_SIGNING_MODE, signed_at=p['at'])
+        proof = {**proof, 'signed_rounds': signed, 'acceptance_mode': ROUND_SIGNING_MODE}
+        order.update(acceptance_rounds=signed, acceptance_mode=ROUND_SIGNING_MODE, signed_at=p['at'],
+                     rejected_rounds=rejected)
+    v.new('acceptance', token, p['at'], record)
     order.update(status=status, conclusion=token)
     save(v, order, p['at'])
-    return {'id': order['id'], 'before': before, 'after': status, 'receipt': token, 'evidence': proof}
+    return {'id': order['id'], 'before': before, 'after': status, 'receipt': token, 'evidence': proof,
+            'acceptance_mode': order.get('acceptance_mode'), 'signed_rounds': signed or []}
+
+
+def release(v, p):
+    order, _, device = check_order(v, p)
+    before = order['status']
+    require(before == 'needs_review' and order.get('invalidated'), 'RELEASE_REQUIRED',
+            '当前工单没有可解除的签收证据失效')
+    require(isinstance(p.get('invalidated'), str) and p['invalidated'] == order['conclusion'],
+            'STALE_INVALIDATION', '须明确引用当前失效记录，旧记录或缺失引用不能解除')
+    record = v.get('acceptance', p['invalidated'])
+    require(record['order'] == order['id'] and record['status'] == 'invalidated',
+            'STALE_INVALIDATION', '引用记录不是本工单当前的签收证据失效')
+    require(text(p['operator']) not in order['workers'], 'REVIEWER', '解除须由施工责任工班之外的独立复核员签认')
+    proof = physical_proof(v, order, p['at'])
+    signed, _ = sign_rounds(v, order, p.get('rounds'), p['at'], proof['final_at'], check_at=p['at'],
+                            fresh_after=record['at'], strict=True)
+    token = receipt(v, p, 'release', 'repair')
+    v.new('acceptance', token, p['at'], {'order': order['id'], 'status': 'accepted', 'prior': p['invalidated'],
+                                        'released_from': p['invalidated'], 'evidence': proof,
+                                        'signed_rounds': signed, 'acceptance_mode': ROUND_SIGNING_MODE,
+                                        'signed_at': p['at'], 'trigger': record.get('failures')})
+    order.update(status='accepted', conclusion=token, acceptance_rounds=signed,
+                 acceptance_mode=ROUND_SIGNING_MODE, signed_at=p['at'], invalidated=None)
+    save(v, order, p['at'])
+    return {'id': order['id'], 'before': before, 'after': 'accepted', 'receipt': token,
+            'evidence': proof, 'released_from': p['invalidated'], 'signed_rounds': signed}
+
+
+def final_action_at(order):
+    return max(s['at'] for s in order['steps'] if s['action'] in order['required'])
+
+
+def invalidate(v, order, effective, failures):
+    token = f'{v.seq}:{order["id"]}:invalidated'
+    v.new('acceptance', token, effective, {'order': order['id'], 'status': 'invalidated',
+                                          'prior': order['conclusion'], 'signed_at': order.get('signed_at'),
+                                          'signed_rounds': order.get('acceptance_rounds', []),
+                                          'failures': failures, 'evidence': [f.get('reading') for f in failures
+                                                                             if f.get('reading')]})
+    order.update(status='needs_review', conclusion=token, invalidated=token)
+    save(v, order, effective)
+
+
+def recheck(v, order, at):
+    """Re-examine the rounds actually covered by the signature with today's facts.
+
+    Multi-round signing keeps an independent basis: only when no signed round
+    survives does the acceptance lose all support.
+    """
+    signed_at = order.get('signed_at')
+    if not order.get('acceptance_rounds') or not signed_at:
+        return []
+    final_at = final_action_at(order)
+    failures, valid = [], 0
+    for signed in order['acceptance_rounds']:
+        try:
+            verify_round(v, order, signed['points'], signed_at, final_at, check_at=at)
+        except Reject as error:
+            failures.append({'round': signed.get('round'), **error.result})
+        else:
+            valid += 1
+    return failures if valid == 0 else []
+
+
+def round_report(v, order, at):
+    signed_at = order.get('signed_at')
+    if not order.get('acceptance_rounds') or not signed_at:
+        return []
+    final_at = final_action_at(order)
+    report = []
+    for signed in order['acceptance_rounds']:
+        entry = {'round': signed.get('round'), 'points': signed['points'], 'captured': signed.get('captured')}
+        try:
+            verify_round(v, order, signed['points'], signed_at, final_at, check_at=at)
+        except Reject as error:
+            report.append({**entry, 'status': 'invalid', **error.result})
+        else:
+            report.append({**entry, 'status': 'available'})
+    return report
 
 
 def refresh(v, at, devices):
     for order in v.all('repair').values():
-        if order['status'] != 'awaiting_acceptance' or order['device'] not in devices:
+        if order['device'] not in devices:
             continue
         effective = max(at, order['at'])
-        try:
-            acceptance_proof(v, order, effective)
-        except Reject as error:
-            token = f'{v.seq}:{order["id"]}:withdrawn'
-            v.new('acceptance', token, effective, {'order': order['id'], 'status': 'withdrawn',
-                                                  'prior': order['conclusion'], 'evidence': error.result})
-            order.update(status='needs_review', conclusion=token)
-            save(v, order, effective)
+        if order['status'] == 'awaiting_acceptance':
+            try:
+                acceptance_evidence(v, order, effective, physical_proof(v, order, effective))
+            except Reject as error:
+                token = f'{v.seq}:{order["id"]}:withdrawn'
+                v.new('acceptance', token, effective, {'order': order['id'], 'status': 'withdrawn',
+                                                      'prior': order['conclusion'], 'evidence': error.result})
+                order.update(status='needs_review', conclusion=token)
+                save(v, order, effective)
+        elif order['status'] == 'accepted':
+            failures = recheck(v, order, at)
+            if failures:
+                invalidate(v, order, effective, failures)
